@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: setup-python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      # Single source of truth: Makefile `check` (unit, compile, shell
+      # syntax, Compose config against .env.example, ruff lint, ty types).  Keep in
+      # sync by running `make check` locally instead of duplicating steps.
+      # Pinned tarball + SHA-256 (never pipe a mutable installer URL to sh).
+      - name: install uv 0.13.15 (pinned, checksum-verified)
+        run: |
+          tmp="$(mktemp -d)"
+          curl -LsSf -o "$tmp/uv.tar.gz" \
+            https://github.com/astral-sh/uv/releases/download/0.13.15/uv-x86_64-unknown-linux-gnu.tar.gz
+          echo "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab  $tmp/uv.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/uv.tar.gz" -C "$tmp" --strip-components=1
+          mkdir -p "$HOME/.local/bin"
+          cp "$tmp/uv" "$tmp/uvx" "$HOME/.local/bin/"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # uvx downloads (ruff / ty in the Makefile check targets) land in
+      # ~/.cache/uv; key on the Makefile, whose tool pins are the inputs.
+      - name: cache uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ hashFiles('Makefile') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-
+
+      - name: make check
+        run: make check

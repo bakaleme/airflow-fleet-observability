@@ -1,0 +1,283 @@
+# Shared Airflow service definitions for deployments/team-a, team-b and team-c.
+#
+# This file is not a runnable deployment.  Start a stack with the scripts
+# (make maple-up && make up); the raw Compose command documented in each
+# deployment file only works after `make maple-up && make build`:
+#
+# Deployment files extend the services below (`extends: {file: ...,
+# service: ...}`), so the three stacks cannot drift.  Relative paths in
+# this file (../../dags) resolve to the repository dags/ directory from
+# every deployment file, which sit at the same depth.  (An earlier
+# `include:`-based sharing was reverted: overriding/extending included
+# services fails on stock Docker Compose 2.x — see HANDOFF.md.)
+#
+# Extended services keep their final names here, so a deployment file only
+# adds its deltas: published ports, deployment identity environment and --
+# for the CeleryExecutor teams -- the executor/broker environment and the
+# Redis dependency.  Environment and depends_on merge as maps across
+# extends, so those deltas overlay the definitions below.
+#
+# The core Airflow services (airflow-init, api-server, scheduler,
+# dag-processor, triggerer) are defined with the LocalExecutor environment.
+# The Celery-only services (redis, worker, flower) carry no profile here:
+# team-a extends them behind profiles: ["celery"] (inactive unless
+# explicitly enabled), team-b/team-c extend them active by default, and
+# team-c clones the worker as worker-1/worker-2 while keeping its own
+# canonical worker profile-gated.
+#
+# Deployment identity (OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+# AIRFLOW__API_AUTH__JWT_ISSUER and AIRFLOW__CORE__DAGS_FOLDER) stays in each
+# deployment file, along with the networks/volumes declarations (extends
+# pulls service definitions only).
+
+# ---------------------------------------------------------------------------
+# Environment shared by every Airflow service.
+# ---------------------------------------------------------------------------
+x-airflow-common-env: &airflow-common-env
+  AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://airflow:airflow@postgres:5432/airflow
+  # Required: Compose refuses to start without AIRFLOW_FERNET_KEY in .env.
+  AIRFLOW__CORE__FERNET_KEY: "${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in .env}"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__API__PORT: "8080"
+  AIRFLOW__API_AUTH__JWT_SECRET: "${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}"
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api-server:8080/execution/
+  PYTHONDONTWRITEBYTECODE: "1"
+  # Shared helpers live above the per-team DAG folder.
+  PYTHONPATH: /opt/airflow/dags
+  # OpenTelemetry export.  Maple accepts OTLP/HTTP only, so traces must use
+  # the otlp_proto_http exporter instead of Airflow's default gRPC "otlp".
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${MAPLE_OTLP_ENDPOINT:-http://maple:4318}
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  # URL-encoded per the OTel env-var spec (SDKs decode %20 to the space);
+  # matches SETUP.md and Maple's Airflow guide.
+  OTEL_EXPORTER_OTLP_HEADERS: "Authorization=Bearer%20${MAPLE_INGEST_KEY:?set MAPLE_INGEST_KEY in .env}"
+  OTEL_METRICS_EXPORTER: otlp
+  OTEL_TRACES_EXPORTER: otlp_proto_http
+  # Airflow's native MeterProvider exports on this interval; 5s keeps short
+  # demo runs visible in Maple instead of waiting for the 60s default.
+  OTEL_METRIC_EXPORT_INTERVAL: "5000"
+  OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: delta
+  AIRFLOW__TRACES__OTEL_ON: "True"
+  AIRFLOW__METRICS__OTEL_ON: "True"
+  AIRFLOW__METRICS__LEGACY_NAMES_ON: "False"
+
+x-airflow-local-env: &airflow-local-env
+  <<: *airflow-common-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+
+x-airflow-celery-env: &airflow-celery-env
+  <<: *airflow-common-env
+  AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+  AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/0
+  AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg://airflow:airflow@postgres:5432/airflow
+
+x-airflow-admin-env: &airflow-admin-env
+  AIRFLOW_ADMIN_USERNAME: ${AIRFLOW_ADMIN_USERNAME:?set AIRFLOW_ADMIN_USERNAME in .env}
+  AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}
+  AIRFLOW_ADMIN_EMAIL: ${AIRFLOW_ADMIN_EMAIL:?set AIRFLOW_ADMIN_EMAIL in .env}
+
+x-airflow-common-depends-on: &airflow-common-depends-on
+  postgres:
+    condition: service_healthy
+
+x-airflow-celery-depends-on: &airflow-celery-depends-on
+  <<: *airflow-common-depends-on
+  redis:
+    condition: service_healthy
+
+x-airflow-init-depends: &airflow-init-depends
+  airflow-init:
+    condition: service_completed_successfully
+
+# ---------------------------------------------------------------------------
+# Service bases.  The airflow-local / airflow-celery pairs keep the executor
+# and its dependencies distinct while every other attribute stays shared.
+# ---------------------------------------------------------------------------
+x-airflow-common: &airflow-common
+  image: ${IMAGE:-airflow-maple:3.4.1}
+  user: "50000:0"
+  restart: unless-stopped
+  # Celery workers warm-shutdown on SIGTERM; give them longer than the
+  # 10s Compose default before SIGKILL (same grace Maple uses).
+  stop_grace_period: 30s
+  networks:
+    - default
+    - maple-obs
+  volumes:
+    - ../../dags:/opt/airflow/dags:ro
+    - airflow-logs:/opt/airflow/logs
+  environment: *airflow-common-env
+  deploy:
+    resources:
+      limits:
+        memory: 1G
+      reservations:
+        memory: 256M
+
+x-airflow-local: &airflow-local
+  <<: *airflow-common
+  environment: *airflow-local-env
+  depends_on: *airflow-common-depends-on
+
+x-airflow-celery: &airflow-celery
+  <<: *airflow-common
+  environment: *airflow-celery-env
+  depends_on: *airflow-celery-depends-on
+
+# ---------------------------------------------------------------------------
+# Command / healthcheck fragments.  depends_on is declared per service below
+# so a Celery service never silently loses its Redis readiness dependency.
+# ---------------------------------------------------------------------------
+x-airflow-init: &airflow-init
+  user: "0:0"
+  restart: "no"
+  entrypoint: /bin/bash
+  command:
+    - -c
+    - |
+      set -euo pipefail
+      mkdir -p /opt/airflow/logs
+      chown -R 50000:0 /opt/airflow/logs
+      /entrypoint airflow db migrate
+      /entrypoint airflow users create \
+        --username "$${AIRFLOW_ADMIN_USERNAME}" \
+        --firstname "Airflow" \
+        --lastname "Admin" \
+        --email "$${AIRFLOW_ADMIN_EMAIL}" \
+        --role Admin \
+        --password "$${AIRFLOW_ADMIN_PASSWORD}"
+
+x-airflow-api-server: &airflow-api-server
+  command: ["airflow", "api-server", "--port", "8080"]
+  healthcheck:
+    # Airflow 3 moved the unauthenticated health endpoint.  /health returns 404.
+    test: ["CMD-SHELL", "curl -fsS http://localhost:8080/api/v2/monitor/health >/dev/null"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 45s
+
+x-airflow-scheduler: &airflow-scheduler
+  command: ["airflow", "scheduler"]
+
+x-airflow-dag-processor: &airflow-dag-processor
+  command: ["airflow", "dag-processor"]
+
+x-airflow-triggerer: &airflow-triggerer
+  command: ["airflow", "triggerer"]
+
+services:
+  # -------------------------------------------------------------------------
+  # Supporting services (identical in every deployment that uses them).
+  # -------------------------------------------------------------------------
+  postgres:
+    # Major tag kept for readability; the digest pins the exact image
+    # (refresh both together).
+    image: postgres:16@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  redis:
+    # Celery-only.  team-a extends it behind the "celery" profile;
+    # team-b/team-c extend it unprofiled (active by default).
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    command: ["redis-server", "--appendonly", "yes"]
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Core Airflow services, defined once under their final names with the
+  # LocalExecutor environment.  CeleryExecutor deployments keep these names
+  # and merge their executor/broker environment and Redis dependency on top
+  # (see deployments/team-b and team-c); airflow-init needs no Redis
+  # dependency under either executor.
+  # -------------------------------------------------------------------------
+  airflow-init:
+    <<: [*airflow-init, *airflow-local]
+    environment:
+      <<: [*airflow-local-env, *airflow-admin-env]
+    depends_on:
+      <<: *airflow-common-depends-on
+
+  api-server:
+    <<: [*airflow-local, *airflow-api-server]
+    depends_on:
+      <<: [*airflow-common-depends-on, *airflow-init-depends]
+
+  scheduler:
+    <<: [*airflow-local, *airflow-scheduler]
+    depends_on:
+      <<: [*airflow-common-depends-on, *airflow-init-depends]
+
+  dag-processor:
+    <<: [*airflow-local, *airflow-dag-processor]
+    depends_on:
+      <<: [*airflow-common-depends-on, *airflow-init-depends]
+
+  triggerer:
+    <<: [*airflow-local, *airflow-triggerer]
+    depends_on:
+      <<: [*airflow-common-depends-on, *airflow-init-depends]
+
+  # -------------------------------------------------------------------------
+  # Celery-only services (team-b, team-c).  No profile here: team-a gates
+  # its extensions behind the "celery" profile, team-b/team-c extend them
+  # active by default, and team-c extends the worker into worker-1/worker-2
+  # (keeping its own canonical worker profile-gated).
+  # -------------------------------------------------------------------------
+  worker:
+    <<: *airflow-celery
+    command: ["airflow", "celery", "worker", "--concurrency", "2"]
+    environment:
+      <<: *airflow-celery-env
+      # Required for a clean Celery warm shutdown.
+      DUMB_INIT_SETSID: "0"
+    depends_on:
+      <<: [*airflow-celery-depends-on, *airflow-init-depends]
+      api-server:
+        condition: service_healthy
+
+  flower:
+    <<: *airflow-celery
+    command: ["airflow", "celery", "flower", "--port", "5555"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5555/ >/dev/null"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      <<: [*airflow-celery-depends-on, *airflow-init-depends]
+
+# ---------------------------------------------------------------------------
+# Networks and volumes are declared in each deployment file: extends pulls
+# service definitions only, not top-level sections.
+# ---------------------------------------------------------------------------

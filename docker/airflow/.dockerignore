@@ -1,0 +1,7 @@
+# Build context is this directory only (scripts/build-image.sh); the
+# Dockerfile COPYs requirements.txt (hash-pinned pip install). Keep the
+# context to exactly those two files so a future widening cannot leak
+# repo-root files (.env, target/).
+*
+!Dockerfile
+!requirements.txt

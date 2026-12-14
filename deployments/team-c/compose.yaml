@@ -1,0 +1,115 @@
+# Airflow 3.4 deployment for Team C (Platform, CeleryExecutor, two workers).
+#
+# This is a local demo stack, not a hardened production deployment: Postgres
+# and Redis use fixed demo credentials.  It uses two workers so traces,
+# metrics and logs from multiple workers can be compared.
+#
+# Start from the repository root:
+#   ./scripts/airflow-up.sh team-c
+# or, only after `make maple-up && make build` (the script builds the
+# local image and checks the maple-obs network; raw Compose does not):
+#   docker compose --env-file .env -f deployments/team-c/compose.yaml up -d
+#
+# UI/API: http://localhost:8082  Flower: http://localhost:5556
+#
+# Service definitions shared by every deployment live in
+# ../_common/compose.yaml; each service below extends its counterpart there.
+# This file adds the Team C identity, published ports, the CeleryExecutor
+# delta over the shared LocalExecutor base services, and the two worker
+# replicas.
+#
+# The local demo shares the "maple-obs" network with Maple.  On a deployment
+# server talking to a remote Maple, set MAPLE_NETWORK_EXTERNAL=false and
+# point MAPLE_OTLP_ENDPOINT at the observability server.
+name: airflow-team-c
+
+services:
+  postgres:
+    extends: {file: ../_common/compose.yaml, service: postgres}
+
+  redis:
+    extends: {file: ../_common/compose.yaml, service: redis}
+
+  airflow-init:
+    extends: {file: ../_common/compose.yaml, service: airflow-init}
+    # Deployment identity is shared by every Airflow service below.  The
+    # executor/broker entries are this deployment's CeleryExecutor delta:
+    # environment merges over the shared LocalExecutor base, so the
+    # executor value is replaced and the broker/backend entries added.
+    environment: &deployment-env
+      AIRFLOW__API_AUTH__JWT_ISSUER: airflow-team-c
+      AIRFLOW__CELERY__BROKER_URL: redis://redis:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags/team-c
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      OTEL_SERVICE_NAME: airflow-team-c
+      OTEL_RESOURCE_ATTRIBUTES: "service.name=airflow-team-c,service.version=3.4.1,deployment.environment.name=team-c,vcs.repository.url.full=https://github.com/bakaleme/airflow-fleet-observability"
+
+  api-server:
+    extends: {file: ../_common/compose.yaml, service: api-server}
+    environment:
+      <<: *deployment-env
+    # CeleryExecutor delta, merged over the shared depends_on (postgres +
+    # airflow-init): the long-running services also wait for Redis.  The
+    # anchor is reused by scheduler/dag-processor/triggerer below.
+    depends_on: &redis-depends-on
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8082:8080"
+
+  scheduler:
+    extends: {file: ../_common/compose.yaml, service: scheduler}
+    environment:
+      <<: *deployment-env
+    depends_on:
+      <<: *redis-depends-on
+
+  dag-processor:
+    extends: {file: ../_common/compose.yaml, service: dag-processor}
+    environment:
+      <<: *deployment-env
+    depends_on:
+      <<: *redis-depends-on
+
+  # Two replicas of the shared worker.  The canonical worker stays inactive
+  # under its "celery" profile, so the default render runs worker-1/worker-2
+  # only.  (Passing --profile celery explicitly would additionally activate
+  # the canonical worker as a third worker; no script does this.)
+  worker-1:
+    extends: {file: ../_common/compose.yaml, service: worker}
+    environment:
+      <<: *deployment-env
+
+  worker-2:
+    extends: {file: ../_common/compose.yaml, service: worker}
+    environment:
+      <<: *deployment-env
+
+  triggerer:
+    extends: {file: ../_common/compose.yaml, service: triggerer}
+    environment:
+      <<: *deployment-env
+    depends_on:
+      <<: *redis-depends-on
+
+  worker:
+    extends: {file: ../_common/compose.yaml, service: worker}
+    profiles: ["celery"]
+
+  flower:
+    extends: {file: ../_common/compose.yaml, service: flower}
+    environment:
+      <<: *deployment-env
+    ports:
+      - "127.0.0.1:5556:5555"
+
+networks:
+  maple-obs:
+    external: ${MAPLE_NETWORK_EXTERNAL:-true}
+    name: maple-obs
+
+volumes:
+  postgres-db-volume:
+  airflow-logs:
+  redis-data:

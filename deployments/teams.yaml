@@ -1,0 +1,36 @@
+# Team registry: the single source of truth for demo teams.
+#
+# Edit this file when adding a team or moving a DAG. It is consumed by:
+#   - scripts/verify-all.sh        (teams, ports, services, DAG sets)
+#   - scripts/airflow-*.sh         (team list, via verify_all.py teams)
+#   - scripts/fleet_status.py      (default port/executor per deployment)
+#   - tests/test_observability_and_dags.py (validates this file against the
+#     Compose stacks, the DAG folders and the README/DEMO team tables)
+#
+# Each team's Compose file must set the same service, environment, DAG
+# folder (/opt/airflow/dags/<team>) and published API port as declared here.
+# trace_dags are the DAGs that must produce a Maple root span when sampled;
+# plain_reference is the no-telemetry baseline and is intentionally absent.
+
+team-a:
+  port: 8080
+  executor: LocalExecutor
+  service: airflow-team-a
+  dags: orders_pipeline plain_reference
+  trace_dags: orders_pipeline
+
+team-b:
+  port: 8081
+  flower_port: 5555
+  executor: CeleryExecutor
+  service: airflow-team-b
+  dags: data_quality_pipeline ml_training_pipeline
+  trace_dags: data_quality_pipeline ml_training_pipeline
+
+team-c:
+  port: 8082
+  flower_port: 5556
+  executor: CeleryExecutor
+  service: airflow-team-c
+  dags: operator_patterns_showcase platform_smoke
+  trace_dags: operator_patterns_showcase platform_smoke

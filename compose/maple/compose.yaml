@@ -1,0 +1,36 @@
+name: maple-obs
+
+services:
+  maple:
+    # Always track the latest Maple release: `make maple-up` pulls on
+    # every run (pull_policy below), so no manual digest bump is needed.
+    image: ghcr.io/mapletechlabs/maple:latest
+    pull_policy: always
+    container_name: maple
+    ports:
+      - "127.0.0.1:4318:4318"
+    environment:
+      MAPLE_LOCAL_INGEST_KEY: ${MAPLE_INGEST_KEY:?set MAPLE_INGEST_KEY in .env}
+      MAPLE_LOCAL_ACCESS_TOKEN: ${MAPLE_ACCESS_TOKEN:?set MAPLE_ACCESS_TOKEN in .env}
+      GOMEMLIMIT: "768MiB"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    volumes:
+      - maple-data:/data
+    stop_grace_period: 30s
+    restart: unless-stopped
+    networks:
+      - maple-obs
+    # No container healthcheck: the image ships no HTTP client. Host scripts
+    # probe http://localhost:4318/health instead (scripts/maple-up.sh).
+
+volumes:
+  maple-data:
+    name: maple-data
+
+networks:
+  maple-obs:
+    name: maple-obs
+    driver: bridge

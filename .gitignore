@@ -1,0 +1,32 @@
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+# Alternate env-file names (e.g. ENV_FILE=prod.env) hold secrets too and
+# must never be stageable by a bare `git add .`.
+*.env
+**/*.env
+.envrc
+**/.envrc
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+*.log
+.DS_Store
+
+target/
+media-src/fframes/team-demo/media/team_*.png
+
+# uv run/uvx scratch (no [project] table, so no lockfile is ever committed;
+# drop the uv.lock line if a project is added). smoke-logs/ is the CI
+# failure-diagnostics dir (.github/workflows/live-smoke.yml).
+.venv/
+uv.lock
+smoke-logs/
+# live-smoke bearer token + exact run id (the workflow removes them, but
+# a local/self-hosted run must never be able to `git add` the token).
+api-token.txt
+run-id.txt

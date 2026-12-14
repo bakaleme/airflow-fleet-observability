@@ -1,0 +1,75 @@
+# Airflow 3.4 deployment for Team A (Commerce, LocalExecutor).
+#
+# Start from the repository root:
+#   ./scripts/airflow-up.sh team-a
+# or, only after `make maple-up && make build` (the script builds the
+# local image and checks the maple-obs network; raw Compose does not):
+#   docker compose --env-file .env -f deployments/team-a/compose.yaml up -d
+#
+# Service definitions shared by every deployment live in
+# ../_common/compose.yaml; each service below extends its counterpart there.
+# This file adds only the Team A identity and published port.  The
+# Celery-only services are extended behind the "celery" profile, so they
+# stay inactive.
+#
+# The "maple-obs" network is shared with the local Maple stack.  On a
+# deployment server that talks to a remote Maple, set
+# MAPLE_NETWORK_EXTERNAL=false and point MAPLE_OTLP_ENDPOINT at that server.
+name: airflow-team-a
+
+services:
+  postgres:
+    extends: {file: ../_common/compose.yaml, service: postgres}
+
+  redis:
+    extends: {file: ../_common/compose.yaml, service: redis}
+    profiles: ["celery"]
+
+  airflow-init:
+    extends: {file: ../_common/compose.yaml, service: airflow-init}
+    # Deployment identity is shared by every Airflow service below.
+    environment: &deployment-env
+      AIRFLOW__API_AUTH__JWT_ISSUER: airflow-team-a
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags/team-a
+      OTEL_SERVICE_NAME: airflow-team-a
+      OTEL_RESOURCE_ATTRIBUTES: "service.name=airflow-team-a,service.version=3.4.1,deployment.environment.name=team-a,vcs.repository.url.full=https://github.com/bakaleme/airflow-fleet-observability"
+
+  api-server:
+    extends: {file: ../_common/compose.yaml, service: api-server}
+    environment:
+      <<: *deployment-env
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  scheduler:
+    extends: {file: ../_common/compose.yaml, service: scheduler}
+    environment:
+      <<: *deployment-env
+
+  dag-processor:
+    extends: {file: ../_common/compose.yaml, service: dag-processor}
+    environment:
+      <<: *deployment-env
+
+  triggerer:
+    extends: {file: ../_common/compose.yaml, service: triggerer}
+    environment:
+      <<: *deployment-env
+
+  worker:
+    extends: {file: ../_common/compose.yaml, service: worker}
+    profiles: ["celery"]
+
+  flower:
+    extends: {file: ../_common/compose.yaml, service: flower}
+    profiles: ["celery"]
+
+networks:
+  maple-obs:
+    external: ${MAPLE_NETWORK_EXTERNAL:-true}
+    name: maple-obs
+
+volumes:
+  postgres-db-volume:
+  airflow-logs:
+  redis-data:

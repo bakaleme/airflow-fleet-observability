@@ -1,0 +1,8 @@
+# Minimal lint gate (see `make check-lint`): syntax errors, pyflakes,
+# import sorting, pyupgrade and ruff's safe misc rules. Style-rule families
+# that rewrite control flow (SIM/BLE/PLR) stay off deliberately.
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "RUF", "B"]

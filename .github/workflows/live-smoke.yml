@@ -1,0 +1,154 @@
+name: live-smoke
+
+# Manual/scheduled end-to-end smoke on a stock Docker Engine runner:
+# Maple + team-a up, one sampled run, one exact Maple root span.
+# The pr-check CI (.github/workflows/ci.yml) stays fast; this job is
+# deliberately not a required check. Steps mirror the stock-Docker
+# transcript in docs/VERIFICATION.md.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: setup-python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+
+      - name: write demo .env
+        run: |
+          umask 077
+          cp .env.example .env
+          python3 - <<'PY'
+          import base64, os, secrets
+          from pathlib import Path
+
+          path = Path(".env")
+          text = path.read_text(encoding="utf-8")
+          replacements = {
+              "MAPLE_INGEST_KEY": secrets.token_hex(32),
+              "MAPLE_ACCESS_TOKEN": secrets.token_hex(32),
+              "AIRFLOW_FERNET_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
+              "AIRFLOW_JWT_SECRET": secrets.token_urlsafe(48),
+              "AIRFLOW_ADMIN_PASSWORD": secrets.token_urlsafe(24),
+          }
+          for key, value in replacements.items():
+              lines = text.splitlines()
+              prefix = key + "="
+              text = "\n".join(
+                  prefix + value if line.startswith(prefix) else line
+                  for line in lines
+              ) + "\n"
+          leftover = [
+              line.split("=", 1)[0]
+              for line in text.splitlines()
+              if "replace-with-" in line
+          ]
+          assert not leftover, f"unreplaced .env placeholders: {leftover}"
+          path.write_text(text, encoding="utf-8")
+          PY
+          chmod 600 .env
+
+      - name: start Maple
+        run: make maple-up
+
+      - name: build Airflow image
+        run: make build
+
+      - name: start team-a
+        run: make up ENV=team-a
+
+      # Trigger with a deterministic run id and take the id from the API
+      # response: the job polls and span-checks that exact run, never
+      # "whichever orders run happens to be newest".
+      - name: trigger sampled orders_pipeline run and capture its id
+        run: |
+          user=$(grep '^AIRFLOW_ADMIN_USERNAME=' .env | cut -d= -f2-)
+          pass=$(grep '^AIRFLOW_ADMIN_PASSWORD=' .env | cut -d= -f2-)
+          token=$(curl -fsS -X POST http://localhost:8080/auth/token -H 'Content-Type: application/json' -d "{\"username\":\"$user\",\"password\":\"$pass\"}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['access_token'])")
+          test -n "$token" && printf '%s' "$token" > api-token.txt && chmod 600 api-token.txt
+          run_id="smoke__${GITHUB_RUN_ID}__${GITHUB_RUN_ATTEMPT}"
+          logical_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          curl -fsS -X POST http://localhost:8080/api/v2/dags/orders_pipeline/dagRuns \
+            -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+            -d "{\"conf\":{\"airflow/trace_sampled\":true},\"dag_run_id\":\"$run_id\",\"logical_date\":\"$logical_date\"}" \
+            | python3 -c "import json,sys; print(json.load(sys.stdin)['dag_run_id'])" > run-id.txt
+          test -s run-id.txt && echo "live-smoke: triggered run $(cat run-id.txt)"
+
+      - name: wait for the exact triggered run to succeed
+        run: |
+          token=$(cat api-token.txt)
+          run_id=$(cat run-id.txt)
+          for i in $(seq 1 60); do
+            # Transient curl/JSON failures are 'pending', not fatal: the
+            # step sits under bash -e/pipefail, so guard the capture.
+            state=$(curl -fsS -H "Authorization: Bearer $token" \
+              "http://localhost:8080/api/v2/dags/orders_pipeline/dagRuns/$run_id" \
+              | python3 -c "import json,sys; print(json.load(sys.stdin).get('state', ''))" || true)
+            echo "poll $i: $run_id state=${state:-pending}"
+            [ "$state" = success ] && break
+            [ "$state" = failed ] && exit 1
+            sleep 10
+          done
+          [ "$state" = success ] || exit 1
+
+      - name: assert Maple root span for the exact run
+        run: |
+          run_id=$(cat run-id.txt)
+          for i in $(seq 1 12); do
+            if docker exec maple maple traces -s airflow-team-a --span-name dag_run.orders_pipeline --since 15m \
+                 | RUN_ID="$run_id" python3 -c "import json,os,sys; rid=os.environ['RUN_ID']; d=json.load(sys.stdin); ok=any(s.get('spanName')=='dag_run.orders_pipeline' and s.get('attributes',{}).get('airflow.dag_run.run_id')==rid for s in d.get('spans',[])); sys.exit(0 if ok else 1)"; then
+              echo "live-smoke: exact run $run_id traced in Maple"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "live-smoke: no root span for exact run $run_id in Maple within 60s" >&2
+          exit 1
+
+      # Logs only — never .env contents or `docker inspect` env dumps.
+      - name: collect container logs on failure
+        if: failure()
+        run: |
+          mkdir -p smoke-logs
+          { docker ps -a
+            echo "--- maple-obs logs ---"
+            docker compose --env-file .env -p maple-obs -f compose/maple/compose.yaml logs --no-color --tail 500
+            echo "--- airflow-team-a logs ---"
+            docker compose --env-file .env -p airflow-team-a -f deployments/team-a/compose.yaml logs --no-color --tail 500
+          } > smoke-logs/compose-logs.txt 2>&1 || true
+
+      - name: upload container logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: live-smoke-logs
+          path: smoke-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: teardown
+        if: always()
+        run: |
+          rm -f api-token.txt run-id.txt
+          make down ENV=team-a || true
+          make maple-down || true
