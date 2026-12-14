@@ -79,6 +79,26 @@ before upgrading, and pin a specific tag/digest in
 `compose/maple/compose.yaml` only to freeze a version. Rotate exposed
 keys and restart affected services.
 
+## If Maple is down: telemetry gaps are not recovered
+
+Airflow itself is unaffected — OTLP export is asynchronous/batch, so
+tasks run and succeed while Maple is unreachable (verified live: a
+sampled run during a Maple stop reached `success`). What happens to the
+telemetry exported in that window:
+
+- Each exporter retries briefly, then drops the batch, logging
+  `Failed to export spans/logs/metrics batch due to timeout, max retries
+  or shutdown` in the task/scheduler logs. Those lines bound the gap.
+- There is **no store-and-forward**: nothing is spooled to disk for
+  later replay (only the SDKs' bounded in-memory batch queues, at
+  framework defaults — this repo does not enlarge or persist them).
+  Spans, logs and metric points from the outage are lost permanently;
+  when Maple returns, only new telemetry flows. There is no backfill.
+- Recover with `make maple-up`, then re-trigger a sampled run to mark
+  the boundary. Data already in Maple's `maple-data` volume is
+  unaffected by stop/start cycles (plain `make maple-down` stops the
+  container and keeps the volume; only `--volumes` deletes it).
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -88,6 +108,7 @@ keys and restart affected services.
 | Dashboard `401` | Use the Maple access token, not the ingest key. |
 | Fleet `401` or `404` | Check the Airflow token and base URL. |
 | Missing trace | Wait for the run to finish. Check sampling and `otlp_proto_http`. |
+| Gap in traces while Maple was down | Telemetry during the outage was dropped, not spooled (no backfill) | Restart Maple (`make maple-up`) and re-trigger a sampled run; bound the gap by the `Failed to export … batch` log lines — see [If Maple is down](#if-maple-is-down-telemetry-gaps-are-not-recovered) |
 | Missing worker spans | Check the worker environment and packages, not just the scheduler. |
 | Two deployments appear together | Give every component a distinct `OTEL_SERVICE_NAME`. |
 | Task counters are zero | Set `...TEMPORALITY_PREFERENCE=delta` on workers too. |

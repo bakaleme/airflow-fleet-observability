@@ -265,7 +265,7 @@ docker exec maple maple logs -s airflow-team-a --trace-id "$TRACE_ID" --since 15
 | Fernet key error | Missing or invalid key | 32-byte url-safe base64; do not rotate after encrypted connections exist |
 | Port already in use | Another service holds the host port | Stop it, or change the host port in **both** `deployments/team-X/compose.yaml` and `deployments/teams.yaml` (`port:`/`flower_port:` — the scripts probe the registry ports, Compose publishes the other half; Maple's 4318 is likewise hardcoded in `scripts/maple-up.sh`) |
 | Image build fails in pip (Podman compat) | Build container has no DNS/PyPI route through the compat API | Build natively: `podman build -t airflow-maple:3.4.1 -f docker/airflow/Dockerfile docker/airflow` (Step 3) |
-| No trace for a manual run | Not sampled | Re-trigger with `CONF='{"airflow/trace_sampled":true}'` |
+| No trace for a manual run | Not sampled, or Maple was down during the run (dropped batches are **not** backfilled) | Re-trigger with `CONF='{"airflow/trace_sampled":true}'` after `make maple-up`; see [Operations](operations.md#if-maple-is-down-telemetry-gaps-are-not-recovered) |
 
 ## Teardown
 
